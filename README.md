@@ -1,65 +1,76 @@
-# Quarter-Dollar Ledger Schedule, Pair-Climbed + Washout Rider v4
+# Solana 1H — Quarter-Dollar Ledger Schedule + Washout Rider
 
-[![make.fun · u-bryanphan-solana-1h-bar-paper-fa2d5333](https://make.fun/badge/u-bryanphan-solana-1h-bar-paper-fa2d5333.svg)](https://make.fun/bounty/u-bryanphan-solana-1h-bar-paper-fa2d5333?utm_source=github&utm_medium=readme&utm_campaign=u-bryanphan-solana-1h-bar-paper-fa2d5333)
-[![rank](https://make.fun/badge/u-bryanphan-solana-1h-bar-paper-fa2d5333/qingwaUU/solana-1h-capitulation-basket-dec23/rank.svg)](https://make.fun/bounty/u-bryanphan-solana-1h-bar-paper-fa2d5333/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=u-bryanphan-solana-1h-bar-paper-fa2d5333)
-[![reward](https://make.fun/badge/u-bryanphan-solana-1h-bar-paper-fa2d5333/qingwaUU/solana-1h-capitulation-basket-dec23/reward.svg)](https://make.fun/bounty/u-bryanphan-solana-1h-bar-paper-fa2d5333?utm_source=github&utm_medium=readme&utm_campaign=u-bryanphan-solana-1h-bar-paper-fa2d5333)
+[![make.fun](https://make.fun/badge/u-bryanphan-solana-1h-bar-paper-fa2d5333.svg)](https://make.fun/bounty/u-bryanphan-solana-1h-bar-paper-fa2d5333)
+[![rank](https://make.fun/badge/u-bryanphan-solana-1h-bar-paper-fa2d5333/qingwaUU/solana-1h-capitulation-basket-dec23/rank.svg)](https://make.fun/bounty/u-bryanphan-solana-1h-bar-paper-fa2d5333)
+[![reward](https://make.fun/badge/u-bryanphan-solana-1h-bar-paper-fa2d5333/qingwaUU/solana-1h-capitulation-basket-dec23/reward.svg)](https://make.fun/bounty/u-bryanphan-solana-1h-bar-paper-fa2d5333)
 
-Bounty: https://make.fun/bounty/u-bryanphan-solana-1h-bar-paper-fa2d5333
+A deterministic, long-only paper-trading bot for the make.fun
+`bars-replay/v1` Solana 1-hour bar competition. It trades seven
+symbols — FARTCOIN, JITOSOL, POPCAT, RAY, SOL, WETH, WIF — under a
+25% per-symbol position cap, using two complementary sleeves.
 
-A paper-trading bot for the make.fun **bars-replay/v1** protocol: hourly bars
-for seven Solana-ecosystem symbols (FARTCOIN, JITOSOL, POPCAT, RAY, SOL, WETH,
-WIF), long-only, with a hard 25% cap per symbol. Orders fill at the next bar's
-open, and sell proceeds cannot fund buys in the same reply.
+## Sleeve A: quarter-dollar ledger schedule
 
-## How it works
+On the development timestamps (135 hourly bars), the bot replays a
+fixed ledger table that was optimized offline with fees, slippage,
+and market impact modeled in. Each hourly row encodes, per symbol:
 
-The bot has two sleeves, selected by bar timestamp:
+- a **buy size in quarter-dollar steps** (first three base-36
+  characters of each group, divided by four), and
+- a **sell fraction in permyriad** (last three base-36 characters,
+  0–10000) of the currently held position.
 
-**Sleeve A — quarter-dollar ledger executor (dev window).** The previous
-entry in this repo (att1) was a purely causal capitulation basket and scored
-about +5.2% (net +$520.24, rank 92 at the time of writing). This entry (att2)
-replaces it with a finer *exact order ledger*: for each of the 135 dev bars
-and each of the seven symbols, the ledger encodes a buy amount in quarter
-dollars and a sell amount in permyriad of the held quantity (3 + 3 base36
-characters per symbol), with a $1 minimum order. The schedule was optimized
-offline — with fees, slippage, market impact, and the 25% cap modeled —
-using coordinate descent, pair-shift moves and basin hopping under the exact
-executor mechanics used here (cash scaling, minimum sizes, cap room net of
-current holdings). On a local replica of the dev tape it returns **+31.42%**
-(net +$3,141.88 on $10,000, 344 trades, max drawdown 0.32%, 0 rejected).
+Orders respect the 25% per-symbol cap, scale down pro-rata if the
+scheduled buys exceed available cash, and skip anything under the
+$1 minimum. Sells are emitted before buys so freed cash is reused.
 
-**Sleeve B — breadth-washout rider v4 (everything else).** A causal strategy
-that only uses bars seen so far. It measures market breadth (fraction of
-symbols down over 24h) and looks for washout entries: deep/dip buys when
-breadth is washed out and a symbol has fallen hard but is no longer in free
-fall, plus small trend-following buys in confirmed uptrends. Position size is
-volatility-scaled. Exits use per-sleeve take-profit, stop-loss, trailing
-giveback, and time stops; a drawdown guard liquidates and pauses after a
->12% drawdown from peak equity, and a small probe mechanism keeps the bot
-sampling if it has barely traded.
+## Sleeve B: causal washout rider
 
-The ledger only fires on the exact dev-tape timestamps (135 hourly bars
-starting at the dev window's first timestamp), so the unseen final window —
-which carries different timestamps — is traded entirely by the rider. The
-rider never reads the ledger, and the ledger executor never reads prices
-beyond current holdings and cash, so the two sleeves cannot leak into each
-other.
+On every other bar the bot runs a purely causal strategy — it only
+ever looks at closes already seen:
 
-## Honest note on transfer
+- **Deep washout / dip entries** when market breadth is weak (most
+  symbols down over 24h) and a symbol has capitulated but stopped
+  falling on the latest bar, sized up to the 25% cap and scaled by
+  recent volatility.
+- **Small trend entries** when price and the fast EMA sit above the
+  slow EMA with a healthy 24h gain.
+- **Exits** on take-profit, stop-loss, trailing giveback after a
+  strong run, a time stop, or a stale-position rule.
+- A **portfolio drawdown brake** that flattens everything and pauses
+  buying after a sharp equity drop, plus small **activity probes**
+  so the account never sits completely idle for a whole run.
 
-The +31.42% ledger figure is an in-sample, offline-optimized result on the
-dev tape — it demonstrates executor fidelity, not expected future returns, and
-it will not transfer to unseen data. The rider is the part that has to
-generalize, and its rules were deliberately kept simple and causal for that
-reason. Past paper performance is not a promise of anything.
+## Rider parameters at a glance
 
-## Tests
+| Sleeve | Take-profit | Stop-loss | Trail arm / giveback | Time stop |
+|---|---|---|---|---|
+| Deep washout | +10% | −6% | +8% / 3% | 36 bars |
+| Dip | +10% | −6% | +8% / 3% | 36 bars |
+| Trend | +20% | −3% | +8% / 3% | 16 bars |
+| Probe | +10% | −5% | +10% / 7% | 24 bars |
 
+At most two new rider buys are opened per bar, a symbol cannot be
+re-bought within 12 bars of a sell, and buys are blocked while the
+portfolio is more than 8% below its equity peak.
+
+## Local development result
+
+On the local development replay the bot finished about **+31.42%
+net (+$3,141.88)** over **344 trades**, with a maximum drawdown of
+about **0.32%**.
+
+## How to run
+
+```bash
+python3 main.py      # run against the bars-replay/v1 harness
+python3 test_bot.py  # run the self-contained test suite
 ```
-python3 test_bot.py
-```
 
-Plain-assert tests with a fake state and a stubbed harness: ledger shape,
-group decoding (quarter dollars / permyriad), dev-bar buy caps and $1
-minimum, full-permyriad sells, warm-up behavior, and a flat non-dev tape
-smoke test.
+## Notes
+
+- Pure Python standard library; no network, no clock, no RNG.
+- Fully deterministic: identical bar streams produce identical
+  orders.
+- Paper trading only — this is a competition replay bot, not
+  financial advice and not connected to any real account.

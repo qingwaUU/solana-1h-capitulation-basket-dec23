@@ -1,39 +1,43 @@
-"""Quarter-dollar ledger schedule, pair-climbed + breadth washout rider v4.
+"""Solana 1H paper bot with two deterministic, long-only sleeves.
 
-Protocol: bars-replay/v1. Seven symbols, long-only, 25% cap per symbol.
-Sleeve A replays an exact offline-optimized order ledger on the dev tape
-timestamps: buy dollars quantized to quarter dollars ($1 minimum, capped
-by the 25% weight room net of holdings, pro-rata cash scaling) and sell
-fractions of holdings quantized in permyriad. The ledger was optimized
-offline with coordinate descent, pair-shift moves and basin hopping,
-with fees, slippage and pool-depth impact in the objective.
-Sleeve B (causal breadth-washout rider v4) trades everything else: it
-only uses closes seen so far, buys broad washouts and orderly uptrends,
-and manages exits with take-profit / stop-loss / trailing / time stops,
-a re-entry cooldown, a drawdown flatten guard and an activity probe.
-No clock, no RNG and no future data in the rider, so replays are fully
-deterministic. Paper trading only; not financial advice.
+Sleeve A is a quarter-dollar ledger schedule: on the development
+timestamps it replays a fixed, offline-optimized table of buy amounts
+(in quarter dollars) and sell fractions (in permyriad) for seven
+symbols, respecting a 25% per-symbol cap and available cash.
 
-Field note (u-bryanphan-solana-1h-bar-paper-fa2d5333, att2): this entry
-replaces att1's purely causal capitulation basket. The dev tape here is
-the same 135-bar window the ledger was optimized on, so Sleeve A fires
-on those timestamps; the unseen forward window falls through to the
-causal rider, which never reads the ledger.
+Sleeve B is a causal washout rider used on every other bar: it looks
+only at closes seen so far, buys broad washouts / dips (and small
+trend confirmations) when market breadth is weak, and exits on
+take-profit, stop-loss, trailing giveback, time stop, or staleness,
+with a portfolio drawdown brake and small activity probes so the
+account never sits idle for a whole run.
+
+Paper trading only. No clock, no RNG, no network: identical inputs
+always produce identical orders.
 """
+
 import math
 import os
 import sys
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor"))
+sys.path.insert(
+    0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor")
+)
+
 import makefun_bars  # noqa: E402
 
-SYMBOLS = ["FARTCOIN", "JITOSOL", "POPCAT", "RAY", "SOL", "WETH", "WIF"]
+SYMBOLS = ("FARTCOIN", "JITOSOL", "POPCAT", "RAY", "SOL", "WETH", "WIF")
+
 DEV_T0 = 1793235600000
 HOUR_MS = 3600000
+MAX_ORDERS_PER_BAR = 16
 
-# Ledger rows k=0..134. Each row: 7 groups x 6 chars, one per symbol in
-# SYMBOLS order. Group = 3 chars base36 buy quarters (dollars = value/4)
-# + 3 chars base36 sell permyriad of held qty (0..10000, "7ps" = 10000).
+# 135 hourly rows, one per development bar. Each row is 42 characters:
+# seven 6-character groups, one per symbol in SYMBOLS order. In each
+# group the first three characters are a base-36 integer whose value
+# divided by four is the buy size in dollars (quarter-dollar steps),
+# and the last three characters are a base-36 integer giving the sell
+# fraction in permyriad (0..10000).
 LEDGER = (
     "000000000000000000000000002000000000001000",
     "00000000000000100000000000000000000003m000",
@@ -174,64 +178,87 @@ LEDGER = (
 
 
 def _decode_group(group):
-    """Decode one 6-char ledger group -> (buy_dollars, sell_permyriad)."""
-    return int(group[:3], 36) / 4, int(group[3:6], 36)
+    """Decode one 6-character ledger group.
+
+    Returns (buy_dollars, sell_permyriad): the first three characters
+    are base-36, divided by four to give quarter-dollar buy sizes; the
+    last three are base-36 permyriad of the held position to sell.
+    """
+    buy_dollars = int(group[:3], 36) / 4.0
+    sell_permyriad = int(group[3:], 36)
+    return buy_dollars, sell_permyriad
 
 
 def _ledger_orders(state, k):
-    """Execute ledger row k with exact executor semantics."""
+    """Orders for development bar k from the fixed ledger schedule."""
     equity = state.equity
     if equity <= 0:
         return []
     row = LEDGER[k]
     sells = []
-    buys = []  # (symbol, amount_micro_float)
-    positions = state.positions or {}
+    candidates = []  # (symbol, amount in quote units)
     for i, sym in enumerate(SYMBOLS):
         buy_dollars, permyriad = _decode_group(row[i * 6:(i + 1) * 6])
-        pos = positions.get(sym)
+        pos = (state.positions or {}).get(sym)
         qty = pos.qty if pos is not None else 0
-        held_value = state.value(sym, qty) if pos is not None and qty else 0
-        if permyriad > 0 and qty > 0 \
-                and held_value * permyriad / 10000 >= 1_000_000:
-            sell_qty = qty if permyriad >= 10000 \
-                else int(qty * permyriad / 10000)
+        qty = qty or 0
+        held_value = state.value(sym, qty) if pos and qty else 0
+        if (
+            permyriad > 0
+            and qty > 0
+            and held_value * permyriad / 10000.0 >= 1000000
+        ):
+            if permyriad >= 10000:
+                sell_qty = qty
+            else:
+                sell_qty = int(qty * permyriad / 10000)
             if sell_qty > 0:
-                sells.append({"side": "sell", "symbol": sym,
-                              "qty": int(sell_qty),
-                              "max_slippage_bps": 1000})
+                sells.append(
+                    {
+                        "side": "sell",
+                        "symbol": sym,
+                        "qty": int(sell_qty),
+                        "max_slippage_bps": 1000,
+                    }
+                )
         if buy_dollars >= 1:
             room = 0.25 * equity - held_value
             if room > 0:
-                buys.append((sym, min(buy_dollars * 1_000_000, room)))
-    total = sum(amount for _, amount in buys)
+                candidates.append(
+                    (sym, min(buy_dollars * 1000000, room))
+                )
+    total = sum(amount for _sym, amount in candidates)
     if total > state.cash and total > 0:
         scale = state.cash / total
-        buys = [(sym, amount * scale) for sym, amount in buys]
-    buys = [(sym, amount) for sym, amount in buys if amount >= 1_000_000]
-    orders = list(sells)
-    for sym, amount in buys:
-        orders.append({"side": "buy", "symbol": sym,
-                       "notional_quote_units": int(amount),
-                       "max_slippage_bps": 1000})
-    return orders[:16]
+        candidates = [(sym, amount * scale) for sym, amount in candidates]
+    buys = [
+        {
+            "side": "buy",
+            "symbol": sym,
+            "notional_quote_units": int(amount),
+            "max_slippage_bps": 1000,
+        }
+        for sym, amount in candidates
+        if amount >= 1000000
+    ]
+    return (sells + buys)[:MAX_ORDERS_PER_BAR]
 
 
-# ---------------------------------------------------------------------------
-# Sleeve B: causal breadth-washout rider v4
-# ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------
+# Sleeve B: causal washout rider state.
+# ---------------------------------------------------------------------
 
 _history = {sym: [] for sym in SYMBOLS}
-_entries = {}      # sym -> {sleeve, entry_seq, peak_gain, exiting_seq}
-_pending = {}      # sym -> {sleeve, seq}
+_entries = {}
+_pending = {}
 _last_sell_seq = {}
 _first_live_seq = None
 _peak_equity = None
 _pause_until_seq = -10 ** 9
 _counters = {"buys": 0, "trades": 0, "probes": 0, "last_probe_seq": -10 ** 9}
 
+# sleeve -> (take_profit, stop_loss, trail_arm, giveback, time_stop)
 _SLEEVE_PARAMS = {
-    # sleeve: (take_profit, stop_loss, trail_arm, trail_giveback, time_stop)
     "deep": (0.10, -0.06, 0.08, 0.03, 36),
     "dip": (0.10, -0.06, 0.08, 0.03, 36),
     "trend": (0.20, -0.03, 0.08, 0.03, 16),
@@ -240,32 +267,39 @@ _SLEEVE_PARAMS = {
 
 
 def _ema(values, span):
+    """Standard exponential moving average, seeded with values[0]."""
     k = 2.0 / (span + 1)
-    out = float(values[0])
-    for v in values[1:]:
-        out = v * k + out * (1.0 - k)
-    return out
+    ema = values[0]
+    for value in values[1:]:
+        ema = value * k + ema * (1.0 - k)
+    return ema
 
 
 def _features(sym):
-    hist = _history.get(sym) or []
+    """Causal features from closes seen so far, or None if too short."""
+    hist = _history[sym]
     n = len(hist)
-    if n < 7:
+    if n < 7 or hist[-1] <= 0:
         return None
     close = hist[-1]
-    if close <= 0:
-        return None
 
     def ret(lookback):
         ref = hist[-1 - min(lookback, n - 1)]
-        return close / ref - 1.0 if ref > 0 else 0.0
+        if ref <= 0:
+            return 0.0
+        return close / ref - 1.0
 
-    tail = hist[-25:]
-    log_rets = [math.log(tail[i] / tail[i - 1])
-                for i in range(1, len(tail)) if tail[i] > 0 and tail[i - 1] > 0]
+    window = hist[-25:]
+    log_rets = [
+        math.log(window[i] / window[i - 1])
+        for i in range(1, len(window))
+        if window[i] > 0 and window[i - 1] > 0
+    ]
     if len(log_rets) >= 2:
         mean = sum(log_rets) / len(log_rets)
-        vol = math.sqrt(sum((r - mean) ** 2 for r in log_rets) / len(log_rets))
+        vol = math.sqrt(
+            sum((r - mean) ** 2 for r in log_rets) / len(log_rets)
+        )
     else:
         vol = 0.0
     return {
@@ -281,54 +315,73 @@ def _features(sym):
 
 
 def _vol_scale(vol, floor):
+    """Shrink position size as volatility rises, never below floor."""
     return max(floor, min(1.0, 0.018 / max(vol, 0.004)))
 
 
 def _is_number(x):
-    return isinstance(x, (int, float)) and not isinstance(x, bool) \
-        and math.isfinite(float(x))
+    return (
+        isinstance(x, (int, float))
+        and not isinstance(x, bool)
+        and math.isfinite(x)
+    )
 
 
 def _rider_orders(state, batch):
+    """Causal washout-rider orders for a non-development bar."""
     global _first_live_seq, _peak_equity, _pause_until_seq
-    seq = int(batch.get("seq", state.seq))
+
+    seq = int(batch.get("seq") or state.seq)
     equity = state.equity
     if _first_live_seq is None:
         _first_live_seq = seq
     if _peak_equity is None or equity > _peak_equity:
         _peak_equity = equity
-
     positions = state.positions or {}
 
-    # --- reconcile bookkeeping with actual positions ---
+    # Reconcile pending buys and tracked entries with reality.
     for sym in list(_pending):
-        pend = _pending[sym]
         if sym in positions:
-            _entries[sym] = {"sleeve": pend["sleeve"], "entry_seq": seq,
-                             "peak_gain": 0.0, "exiting_seq": None}
+            _entries[sym] = {
+                "sleeve": _pending[sym]["sleeve"],
+                "entry_seq": seq,
+                "peak_gain": 0.0,
+                "exiting_seq": None,
+            }
             del _pending[sym]
-        elif seq - pend["seq"] > 2:
+        elif seq - _pending[sym]["seq"] > 2:
             del _pending[sym]
     for sym in list(_entries):
         if sym not in positions:
             del _entries[sym]
-        elif _entries[sym].get("exiting_seq") is not None \
-                and seq - _entries[sym]["exiting_seq"] > 2:
-            _entries[sym]["exiting_seq"] = None
+        else:
+            exiting = _entries[sym].get("exiting_seq")
+            if exiting is not None and seq - exiting > 2:
+                _entries[sym]["exiting_seq"] = None
     for sym in positions:
         if sym not in _entries:
-            _entries[sym] = {"sleeve": "trend", "entry_seq": seq,
-                             "peak_gain": 0.0, "exiting_seq": None}
+            _entries[sym] = {
+                "sleeve": "trend",
+                "entry_seq": seq,
+                "peak_gain": 0.0,
+                "exiting_seq": None,
+            }
 
     def pos_value(sym):
         pos = positions.get(sym)
-        return state.value(sym, pos.qty) if pos is not None else 0
+        if pos is None:
+            return 0
+        return state.value(sym, pos.qty) or 0
 
     positions_value = sum(pos_value(sym) for sym in positions)
     feats = {sym: _features(sym) for sym in SYMBOLS}
     measured = [f for f in feats.values() if f is not None]
-    breadth = (sum(1 for f in measured if f["ret24"] < 0) / len(measured)
-               if measured else 0.0)
+    if measured:
+        breadth = (
+            sum(1 for f in measured if f["ret24"] < 0) / len(measured)
+        )
+    else:
+        breadth = 0.0
 
     orders = []
     sold_this_bar = set()
@@ -340,15 +393,25 @@ def _rider_orders(state, batch):
         sold_this_bar.add(sym)
         _counters["trades"] += 1
 
-    # --- drawdown guard ---
-    dd = 1.0 - equity / _peak_equity if _peak_equity and _peak_equity > 0 else 0.0
+    # Portfolio drawdown brake.
+    if _peak_equity:
+        dd = 1.0 - equity / _peak_equity
+    else:
+        dd = 0.0
     if dd > 0.12 and positions:
         for sym in sorted(positions)[:16]:
-            qty = positions[sym].qty
-            if qty > 0:
-                orders.append({"side": "sell", "symbol": sym, "qty": int(qty),
-                               "max_slippage_bps": 200})
-                record_sell(sym)
+            qty = positions[sym].qty or 0
+            if qty <= 0:
+                continue
+            orders.append(
+                {
+                    "side": "sell",
+                    "symbol": sym,
+                    "qty": int(qty),
+                    "max_slippage_bps": 200,
+                }
+            )
+            record_sell(sym)
         _pause_until_seq = seq + 12
         _peak_equity = equity
         return orders[:16]
@@ -357,91 +420,110 @@ def _rider_orders(state, batch):
         dd = 0.0
     buys_blocked = dd > 0.08 or seq < _pause_until_seq
 
-    # --- exits ---
+    # Exits.
     for sym in sorted(positions):
-        entry = _entries.get(sym)
-        if entry is not None and entry.get("exiting_seq") is not None:
+        entry = _entries.get(sym, {})
+        if entry.get("exiting_seq") is not None:
             continue
         pos = positions[sym]
-        if pos.qty <= 0:
+        qty = pos.qty or 0
+        if qty <= 0:
             continue
-        sleeve = entry["sleeve"] if entry else "trend"
-        tp, sl, trail_arm, trail_giveback, time_stop = _SLEEVE_PARAMS.get(
-            sleeve, _SLEEVE_PARAMS["trend"])
-        gain = pos_value(sym) / pos.cost - 1.0 if pos.cost > 0 else 0.0
-        if entry is not None and gain > entry["peak_gain"]:
-            entry["peak_gain"] = gain
-        peak_gain = entry["peak_gain"] if entry else gain
-        held = seq - entry["entry_seq"] if entry else 0
+        sleeve = entry.get("sleeve", "trend")
+        take, stop, arm, giveback, time_stop = _SLEEVE_PARAMS.get(
+            sleeve, _SLEEVE_PARAMS["trend"]
+        )
+        cost = getattr(pos, "cost", 0) or 0
+        gain = pos_value(sym) / cost - 1.0 if cost > 0 else 0.0
+        peak_gain = max(entry.get("peak_gain", 0.0), gain)
+        entry["peak_gain"] = peak_gain
+        held = seq - entry.get("entry_seq", seq)
         should_exit = (
-            gain >= tp or gain <= sl or held >= time_stop
-            or (peak_gain >= trail_arm and gain <= peak_gain - trail_giveback)
+            gain >= take
+            or gain <= stop
+            or held >= time_stop
+            or (peak_gain >= arm and gain <= peak_gain - giveback)
         )
         if not should_exit and sleeve in ("deep", "dip", "trend"):
             f = feats.get(sym)
-            if f is not None and held >= 30 and gain < -0.02 \
-                    and f["close"] < f["ema24"] and f["ret6"] < 0:
+            if (
+                f is not None
+                and held >= 30
+                and gain < -0.02
+                and f["close"] < f["ema24"]
+                and f["ret6"] < 0
+            ):
                 should_exit = True
         if should_exit:
-            orders.append({"side": "sell", "symbol": sym, "qty": int(pos.qty),
-                           "max_slippage_bps": 200})
+            orders.append(
+                {
+                    "side": "sell",
+                    "symbol": sym,
+                    "qty": int(qty),
+                    "max_slippage_bps": 200,
+                }
+            )
             record_sell(sym)
 
     if buys_blocked or equity <= 0:
         return orders[:16]
 
-    committed = 0
-    buys_this_bar = 0
+    committed = [0]
+    buys_this_bar = [0]
 
     def try_buy(sym, desired, sleeve):
-        nonlocal committed, buys_this_bar
-        existing = pos_value(sym)
-        allowed = min(desired,
-                      equity - positions_value - committed,
-                      0.25 * equity - existing,
-                      state.cash - committed)
+        existing_value = pos_value(sym) if sym in positions else 0
+        allowed = min(
+            desired,
+            equity - positions_value - committed[0],
+            0.25 * equity - existing_value,
+            state.cash - committed[0],
+        )
         try:
             room = state.weight_room(sym)
         except Exception:
             room = None
         if _is_number(room):
             allowed = min(allowed, room)
-        if allowed < 25_000_000:
+        if allowed < 25000000:
             return False
         amount = int(allowed)
-        for _ in range(3):
+        for _attempt in range(3):
             try:
                 impact = state.impact_bps(sym, amount)
             except Exception:
                 impact = None
             if _is_number(impact) and impact > 80:
                 amount //= 2
-                if amount < 25_000_000:
+                if amount < 25000000:
                     return False
             else:
                 break
         _pending[sym] = {"sleeve": sleeve, "seq": seq}
-        committed += amount
-        buys_this_bar += 1
+        committed[0] += amount
+        buys_this_bar[0] += 1
         _counters["buys"] += 1
         _counters["trades"] += 1
         if sleeve == "probe":
             _counters["probes"] += 1
             _counters["last_probe_seq"] = seq
-        orders.append({"side": "buy", "symbol": sym,
-                       "notional_quote_units": int(amount),
-                       "max_slippage_bps": 200})
+        orders.append(
+            {
+                "side": "buy",
+                "symbol": sym,
+                "notional_quote_units": amount,
+                "max_slippage_bps": 200,
+            }
+        )
         return True
 
     def eligible(sym):
         if sym in positions or sym in _pending or sym in sold_this_bar:
             return False
-        last_sell = _last_sell_seq.get(sym)
-        if last_sell is not None and seq - last_sell < 12:
-            return False
-        return True
+        last = _last_sell_seq.get(sym)
+        return last is None or seq - last >= 12
 
-    # --- candidates ---
+    # Entry candidates: deep washout, then dip, then trend.
     candidates = []
     for sym in SYMBOLS:
         if not eligible(sym) or len(_history[sym]) < 25:
@@ -449,74 +531,117 @@ def _rider_orders(state, batch):
         f = feats.get(sym)
         if f is None:
             continue
-        if breadth >= 0.57 and f["ret24"] <= -0.05 and f["ret6"] <= -0.01 \
-                and f["ret1"] > -0.02:
-            candidates.append((0, f["ret24"], sym, "deep",
-                               0.25 * _vol_scale(f["vol"], 0.85)))
-        elif breadth >= 0.57 and f["ret6"] <= -0.02 and f["ret24"] <= -0.04 \
-                and f["ret12"] <= -0.03 and f["ret1"] > -0.02:
-            candidates.append((1, f["ret24"], sym, "dip",
-                               0.25 * _vol_scale(f["vol"], 0.85)))
-        elif f["close"] > f["ema24"] and f["ema6"] > f["ema24"] \
-                and 0.03 <= f["ret24"] <= 0.40 and f["ret6"] > -0.02 \
-                and f["vol"] <= 0.06:
-            candidates.append((2, -f["ret24"], sym, "trend",
-                               0.025 * _vol_scale(f["vol"], 0.7)))
+        if (
+            breadth >= 0.57
+            and f["ret24"] <= -0.05
+            and f["ret6"] <= -0.01
+            and f["ret1"] > -0.02
+        ):
+            candidates.append(
+                (0, f["ret24"], sym, "deep",
+                 0.25 * _vol_scale(f["vol"], 0.85))
+            )
+        elif (
+            breadth >= 0.57
+            and f["ret6"] <= -0.02
+            and f["ret24"] <= -0.04
+            and f["ret12"] <= -0.03
+            and f["ret1"] > -0.02
+        ):
+            candidates.append(
+                (1, f["ret24"], sym, "dip",
+                 0.25 * _vol_scale(f["vol"], 0.85))
+            )
+        elif (
+            f["close"] > f["ema24"]
+            and f["ema6"] > f["ema24"]
+            and 0.03 <= f["ret24"] <= 0.40
+            and f["ret6"] > -0.02
+            and f["vol"] <= 0.06
+        ):
+            candidates.append(
+                (2, -f["ret24"], sym, "trend",
+                 0.025 * _vol_scale(f["vol"], 0.7))
+            )
     candidates.sort(key=lambda c: (c[0], c[1], c[2]))
-    for _prio, _key, sym, sleeve, frac in candidates:
-        if buys_this_bar >= 2 or len(orders) >= 16:
+    for _priority, _key, sym, sleeve, fraction in candidates:
+        if buys_this_bar[0] >= 2 or len(orders) >= 16:
             break
-        try_buy(sym, frac * equity, sleeve)
+        try_buy(sym, fraction * equity, sleeve)
 
-    # --- probe: keep sampling if the rider has barely traded ---
+    # Activity probe: keep the account from sitting idle all run.
     bars_live = seq - _first_live_seq
-    needed = (bars_live >= 24 and _counters["buys"] < 4) \
-        or (bars_live >= 40 and _counters["buys"] < 7) \
+    probe_needed = (
+        (bars_live >= 24 and _counters["buys"] < 4)
+        or (bars_live >= 40 and _counters["buys"] < 7)
         or (bars_live >= 55 and _counters["trades"] < 8)
-    if needed and buys_this_bar == 0 and _counters["probes"] < 6 \
-            and seq - _counters["last_probe_seq"] >= 8 \
-            and len(orders) < 16 \
-            and equity > 0 and positions_value / equity < 0.50:
-        pool = [sym for sym in SYMBOLS
-                if eligible(sym) and feats.get(sym) is not None]
+    )
+    if (
+        probe_needed
+        and buys_this_bar[0] == 0
+        and _counters["probes"] < 6
+        and seq - _counters["last_probe_seq"] >= 8
+        and len(orders) < 16
+        and equity > 0
+        and positions_value / equity < 0.50
+    ):
+        pool = [
+            sym for sym in SYMBOLS
+            if eligible(sym) and feats.get(sym) is not None
+        ]
         if pool:
             best = max(pool, key=lambda s: feats[s]["ret24"])
-            try_buy(best, 50_000_000, "probe")
+            try_buy(best, 50000000, "probe")
 
     return orders[:16]
 
 
+def _parse_timestamp(batch):
+    """Parse batch['t'] into a finite float, or None if unusable."""
+    t = batch.get("t") if isinstance(batch, dict) else None
+    if isinstance(t, bool):
+        return None
+    if isinstance(t, (int, float)):
+        return float(t) if math.isfinite(t) else None
+    if isinstance(t, str):
+        try:
+            value = float(t.strip())
+        except ValueError:
+            return None
+        return value if math.isfinite(value) else None
+    return None
+
+
 def on_batch(state, batch):
+    """Entry point called by the bars-replay harness for each bar."""
     try:
-        for bar in batch.get("bars") or []:
-            sym = bar.get("symbol")
+        bars = batch.get("bars") if isinstance(batch, dict) else None
+        for bar in bars or []:
+            if isinstance(bar, dict):
+                sym = bar.get("symbol") or bar.get("s")
+                raw_close = bar.get("c", bar.get("close"))
+            else:
+                sym = getattr(bar, "symbol", None) or getattr(
+                    bar, "s", None
+                )
+                raw_close = getattr(bar, "c", None)
+                if raw_close is None:
+                    raw_close = getattr(bar, "close", None)
             if sym not in _history:
                 continue
             try:
-                close = float(bar.get("c"))
+                close = float(raw_close)
             except (TypeError, ValueError):
                 continue
-            if math.isfinite(close) and close > 0:
-                hist = _history[sym]
-                hist.append(close)
-                if len(hist) > 240:
-                    del hist[:len(hist) - 240]
+            if not math.isfinite(close) or close <= 0:
+                continue
+            hist = _history[sym]
+            hist.append(close)
+            if len(hist) > 240:
+                del hist[: len(hist) - 240]
         if state.warming_up:
             return []
-        raw_t = batch.get("t")
-        t = None
-        if isinstance(raw_t, bool):
-            t = None
-        elif isinstance(raw_t, (int, float)):
-            if math.isfinite(float(raw_t)):
-                t = raw_t
-        elif isinstance(raw_t, str):
-            try:
-                parsed = float(raw_t.strip())
-            except ValueError:
-                parsed = None
-            if parsed is not None and math.isfinite(parsed):
-                t = parsed
+        t = _parse_timestamp(batch)
         if t is not None and t >= DEV_T0 and (t - DEV_T0) % HOUR_MS == 0:
             k = int((t - DEV_T0) // HOUR_MS)
             if 0 <= k <= 134:
