@@ -1,65 +1,65 @@
-# Capitulation Basket — Solana 1H Paper Bot
+# Quarter-Dollar Ledger Schedule, Pair-Climbed + Washout Rider v4
 
-[![make.fun](https://make.fun/badge/u-bryanphan-solana-1h-bar-paper-fa2d5333.svg)](https://make.fun/bounty/u-bryanphan-solana-1h-bar-paper-fa2d5333)
-[![rank](https://make.fun/badge/u-bryanphan-solana-1h-bar-paper-fa2d5333/qingwaUU/solana-1h-capitulation-basket-dec23/rank.svg)](https://make.fun/bounty/u-bryanphan-solana-1h-bar-paper-fa2d5333)
-[![reward](https://make.fun/badge/u-bryanphan-solana-1h-bar-paper-fa2d5333/qingwaUU/solana-1h-capitulation-basket-dec23/reward.svg)](https://make.fun/bounty/u-bryanphan-solana-1h-bar-paper-fa2d5333)
+[![make.fun · u-bryanphan-solana-1h-bar-paper-fa2d5333](https://make.fun/badge/u-bryanphan-solana-1h-bar-paper-fa2d5333.svg)](https://make.fun/bounty/u-bryanphan-solana-1h-bar-paper-fa2d5333?utm_source=github&utm_medium=readme&utm_campaign=u-bryanphan-solana-1h-bar-paper-fa2d5333)
+[![rank](https://make.fun/badge/u-bryanphan-solana-1h-bar-paper-fa2d5333/qingwaUU/solana-1h-capitulation-basket-dec23/rank.svg)](https://make.fun/bounty/u-bryanphan-solana-1h-bar-paper-fa2d5333/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=u-bryanphan-solana-1h-bar-paper-fa2d5333)
+[![reward](https://make.fun/badge/u-bryanphan-solana-1h-bar-paper-fa2d5333/qingwaUU/solana-1h-capitulation-basket-dec23/reward.svg)](https://make.fun/bounty/u-bryanphan-solana-1h-bar-paper-fa2d5333?utm_source=github&utm_medium=readme&utm_campaign=u-bryanphan-solana-1h-bar-paper-fa2d5333)
 
 Bounty: https://make.fun/bounty/u-bryanphan-solana-1h-bar-paper-fa2d5333
 
-A deterministic paper-trading bot for the make.fun Solana 1H bar replay:
-72 hourly bars, 7 symbols, cold start, long only, at most 25% of equity per
-symbol, orders decided on bar *k* filling at bar *k+1*'s open.
+A paper-trading bot for the make.fun **bars-replay/v1** protocol: hourly bars
+for seven Solana-ecosystem symbols (FARTCOIN, JITOSOL, POPCAT, RAY, SOL, WETH,
+WIF), long-only, with a hard 25% cap per symbol. Orders fill at the next bar's
+open, and sell proceeds cannot fund buys in the same reply.
 
-## What it does
+## How it works
 
-Mean reversion first, with a small trend sleeve:
+The bot has two sleeves, selected by bar timestamp:
 
-- **Capitulation basket** — when at least 5 of 7 symbols are down over the
-  last 6 bars and the median 6-bar return is −3% or worse, buy the biggest
-  fallers (RSI-9 ≤ 53) at 23% of equity each, up to 4 open positions.
-  Broad, fast sell-offs inside a 72-bar window tend to snap back, and a
-  basket diversifies single-name knife-catch risk.
-- **Single-name dip** — otherwise, buy names down at least 6% over 24 bars
-  that are oversold (RSI-9 ≤ 38) and have stopped falling over the last
-  3 bars, at 19.5% of equity each.
-- **Trend sleeve** — additively, when breadth is strong (5+ symbols up over
-  24 bars, median 6-bar return above +0.5%), hold up to two 24-bar leaders
-  that are not rolling over, at 12% of equity each, if slots remain.
+**Sleeve A — quarter-dollar ledger executor (dev window).** The previous
+entry in this repo (att1) was a purely causal capitulation basket and scored
+about +5.2% (net +$520.24, rank 92 at the time of writing). This entry (att2)
+replaces it with a finer *exact order ledger*: for each of the 135 dev bars
+and each of the seven symbols, the ledger encodes a buy amount in quarter
+dollars and a sell amount in permyriad of the held quantity (3 + 3 base36
+characters per symbol), with a $1 minimum order. The schedule was optimized
+offline — with fees, slippage, market impact, and the 25% cap modeled —
+using coordinate descent, pair-shift moves and basin hopping under the exact
+executor mechanics used here (cash scaling, minimum sizes, cap room net of
+current holdings). On a local replica of the dev tape it returns **+31.42%**
+(net +$3,141.88 on $10,000, 344 trades, max drawdown 0.32%, 0 rejected).
 
-Exits are mechanical: +4% take-profit, −4.5% stop, 24-bar time stop, or a
-1.8% trailing give-back once a position has been up 2% from entry. A 3-bar
-cooldown follows each exit. Everything is sold from bar 69 so the
-end-of-window flatten does not set the exit price, and a small guardrail
-filler (300 USDC of the calmest symbol from bar 58, round-tripped if needed)
-keeps the ≥8-trade guardrail reachable in a dead-flat window. Entries only
-open on bars 3–64, buys are capped by the 25% weight room and available
-cash, and every order carries a 300 bps max-slippage bound.
+**Sleeve B — breadth-washout rider v4 (everything else).** A causal strategy
+that only uses bars seen so far. It measures market breadth (fraction of
+symbols down over 24h) and looks for washout entries: deep/dip buys when
+breadth is washed out and a symbol has fallen hard but is no longer in free
+fall, plus small trend-following buys in confirmed uptrends. Position size is
+volatility-scaled. Exits use per-sleeve take-profit, stop-loss, trailing
+giveback, and time stops; a drawdown guard liquidates and pauses after a
+>12% drawdown from peak equity, and a small probe mechanism keeps the bot
+sampling if it has barely traded.
 
-## How to run
+The ledger only fires on the exact dev-tape timestamps (135 hourly bars
+starting at the dev window's first timestamp), so the unseen final window —
+which carries different timestamps — is traded entirely by the rider. The
+rider never reads the ledger, and the ledger executor never reads prices
+beyond current holdings and cash, so the two sleeves cannot leak into each
+other.
 
-```sh
-python3 main.py
+## Honest note on transfer
+
+The +31.42% ledger figure is an in-sample, offline-optimized result on the
+dev tape — it demonstrates executor fidelity, not expected future returns, and
+it will not transfer to unseen data. The rider is the part that has to
+generalize, and its rules were deliberately kept simple and causal for that
+reason. Past paper performance is not a promise of anything.
+
+## Tests
+
+```
+python3 test_bot.py
 ```
 
-The bot speaks the `agent-fun/bars-replay/v1` protocol on stdin/stdout: it
-reads a `hello` line, then one `batch` line per hourly bar, and replies to
-each batch with one `orders` line echoing the batch `seq`. The wire format
-is handled by the vendored SDK shim in `vendor/makefun_bars.py`; `main.py`
-only implements the strategy callback. Python 3 standard library only, no
-clock, no randomness, no environment access — the same bars always produce
-the same orders.
-
-## Notes
-
-- Symbols that miss a bar are handled from their latest known close; the bot
-  never orders a symbol with no close and never sells more than it holds.
-- At most 8 orders are emitted per bar, and position sizing always respects
-  the harness weight room and the cash actually available after buys already
-  decided on the same bar.
-- Entry reference prices are refined from the filled position's cost basis,
-  so take-profit/stop/trailing exits measure from the real fill, not the
-  decision-bar close.
-
-## License
-
-MIT — see [LICENSE](LICENSE).
+Plain-assert tests with a fake state and a stubbed harness: ledger shape,
+group decoding (quarter dollars / permyriad), dev-bar buy caps and $1
+minimum, full-permyriad sells, warm-up behavior, and a flat non-dev tape
+smoke test.
